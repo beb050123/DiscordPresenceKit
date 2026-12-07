@@ -11,6 +11,30 @@ static std::atomic<bool> g_sdkInitialized{false};
 static std::atomic<bool> g_callbacksCrashed{false};
 static std::atomic<bool> g_clientReady{false};
 static dispatch_queue_t g_discordQueue = nil;
+static const void *kDiscordQueueKey = &kDiscordQueueKey;
+
+/// The one queue every SDK call runs on. The client is created, used and
+/// freed there, so an update can never meet a client that shutdown is
+/// freeing, and two updates can never be inside the SDK at once.
+static dispatch_queue_t DiscordQueue(void) {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        g_discordQueue = dispatch_queue_create("com.discordpresencekit.sdk", DISPATCH_QUEUE_SERIAL);
+        dispatch_queue_set_specific(g_discordQueue, kDiscordQueueKey, (void *)kDiscordQueueKey, NULL);
+    });
+    return g_discordQueue;
+}
+
+/// Runs the block on the SDK queue and waits for it. Safe to call from
+/// the queue itself.
+static void RunOnDiscordQueue(dispatch_block_t block) {
+    dispatch_queue_t queue = DiscordQueue();
+    if (dispatch_get_specific(kDiscordQueueKey) != NULL) {
+        block();
+    } else {
+        dispatch_sync(queue, block);
+    }
+}
 
 @interface DiscordSDKBridge ()
 @property (nonatomic, assign) struct Discord_Client *client;
@@ -34,12 +58,7 @@ static dispatch_queue_t g_discordQueue = nil;
         _client = NULL;
         _isInitialized = NO;
         _hasCalledCallbacksSuccessfully = NO;
-        
-        // Initialize the global dispatch queue once
-        static dispatch_once_t onceToken;
-        dispatch_once(&onceToken, ^{
-            g_discordQueue = dispatch_queue_create("com.discordpresencekit.callbacks", DISPATCH_QUEUE_SERIAL);
-        });
+        (void)DiscordQueue();
     }
     return self;
 }
@@ -70,6 +89,19 @@ static dispatch_queue_t g_discordQueue = nil;
 
 - (BOOL)initializeWithApplicationID:(NSString *)applicationID
                               error:(NSError **)error {
+    __block BOOL succeeded = NO;
+    __block NSError *failure = nil;
+    RunOnDiscordQueue(^{
+        succeeded = [self unlockedInitializeWithApplicationID:applicationID error:&failure];
+    });
+    if (!succeeded && error) {
+        *error = failure;
+    }
+    return succeeded;
+}
+
+- (BOOL)unlockedInitializeWithApplicationID:(NSString *)applicationID
+                                      error:(NSError **)error {
     if (_isInitialized) {
         if (error) {
             *error = [NSError errorWithDomain:@"DiscordPresenceKit"
@@ -138,6 +170,46 @@ static dispatch_queue_t g_discordQueue = nil;
 }
 
 - (BOOL)updatePresenceWithDetails:(NSString *)details
+                           state:(NSString *)state
+                  startTimestamp:(NSNumber *)startTimestamp
+                    endTimestamp:(NSNumber *)endTimestamp
+                   largeImageKey:(NSString *)largeImageKey
+                     largeText:(NSString *)largeText
+                   smallImageKey:(NSString *)smallImageKey
+                     smallText:(NSString *)smallText
+                  button1Label:(NSString *)button1Label
+                   button1Url:(NSString *)button1Url
+                  button2Label:(NSString *)button2Label
+                   button2Url:(NSString *)button2Url
+                    activityType:(NSInteger)activityType
+                applicationName:(NSString *)applicationName
+                         error:(NSError **)error {
+    __block BOOL succeeded = NO;
+    __block NSError *failure = nil;
+    RunOnDiscordQueue(^{
+        succeeded = [self unlockedUpdatePresenceWithDetails:details
+                                                      state:state
+                                             startTimestamp:startTimestamp
+                                               endTimestamp:endTimestamp
+                                              largeImageKey:largeImageKey
+                                                  largeText:largeText
+                                              smallImageKey:smallImageKey
+                                                  smallText:smallText
+                                               button1Label:button1Label
+                                                 button1Url:button1Url
+                                               button2Label:button2Label
+                                                 button2Url:button2Url
+                                               activityType:activityType
+                                            applicationName:applicationName
+                                                      error:&failure];
+    });
+    if (!succeeded && error) {
+        *error = failure;
+    }
+    return succeeded;
+}
+
+- (BOOL)unlockedUpdatePresenceWithDetails:(NSString *)details
                            state:(NSString *)state
                   startTimestamp:(NSNumber *)startTimestamp
                     endTimestamp:(NSNumber *)endTimestamp
@@ -295,34 +367,30 @@ static dispatch_queue_t g_discordQueue = nil;
 }
 
 - (void)runCallbacks {
-    // Don't call if we know it crashes
-    if (g_callbacksCrashed.load()) {
-        return;
-    }
-
-    // Skip if not initialized
-    if (!_isInitialized || _client == NULL) {
-        return;
-    }
-
-    // Check if client is ready before calling RunCallbacks
-    // The SDK can crash if we call RunCallbacks before it's fully initialized
-    if (!g_clientReady.load() && !_hasCalledCallbacksSuccessfully) {
-        // Client not ready yet - check status
-        enum Discord_Client_Status status = Discord_Client_GetStatus(_client);
-        
-        // Only proceed if connected or ready
-        if (status != Discord_Client_Status_Connected &&
-            status != Discord_Client_Status_Ready) {
+    RunOnDiscordQueue(^{
+        // Don't call if we know it crashes
+        if (g_callbacksCrashed.load()) {
             return;
         }
-    }
 
-    // Dispatch to serial queue for thread safety
-    dispatch_sync(g_discordQueue, ^{
+        // Skip if not initialized
+        if (!self->_isInitialized || self->_client == NULL) {
+            return;
+        }
+
+        // The SDK can crash if RunCallbacks is called before the client
+        // is connected, so wait until it is.
+        if (!g_clientReady.load() && !self->_hasCalledCallbacksSuccessfully) {
+            enum Discord_Client_Status status = Discord_Client_GetStatus(self->_client);
+            if (status != Discord_Client_Status_Connected &&
+                status != Discord_Client_Status_Ready) {
+                return;
+            }
+        }
+
         @try {
             Discord_RunCallbacks();
-            _hasCalledCallbacksSuccessfully = YES;
+            self->_hasCalledCallbacksSuccessfully = YES;
         } @catch (NSException *exception) {
             // Mark as crashed to prevent future calls
             g_callbacksCrashed.store(true);
@@ -332,15 +400,20 @@ static dispatch_queue_t g_discordQueue = nil;
 }
 
 - (void)shutdown {
-    if (_client != NULL) {
-        Discord_Client_Disconnect(_client);
-        Discord_Client_Drop(_client);
-        free(_client);
-        _client = NULL;
-    }
-    _isInitialized = NO;
-    _hasCalledCallbacksSuccessfully = NO;
-    g_clientReady.store(false);
+    // dealloc ends here too, where self must not be retained by a block.
+    __unsafe_unretained DiscordSDKBridge *unretainedSelf = self;
+    RunOnDiscordQueue(^{
+        DiscordSDKBridge *bridge = unretainedSelf;
+        if (bridge->_client != NULL) {
+            Discord_Client_Disconnect(bridge->_client);
+            Discord_Client_Drop(bridge->_client);
+            free(bridge->_client);
+            bridge->_client = NULL;
+        }
+        bridge->_isInitialized = NO;
+        bridge->_hasCalledCallbacksSuccessfully = NO;
+        g_clientReady.store(false);
+    });
 }
 
 @end
